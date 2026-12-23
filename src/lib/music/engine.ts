@@ -595,11 +595,15 @@ export class Engine {
         : role === "flute" || role === "horn"
           ? 0.72
           : role === "piano"
-            ? 1.35
+            ? 2.6
+            : role === "bass"
+            ? 2.2
             : role === "harp"
               ? 1.55
-              : role === "mandolin"
-                ? 1.2
+              : role === "jewharp"
+                ? 6.0 // +21 dB locked level, dry
+                : role === "mandolin"
+                  ? 1.2
                 : 1;
     const peak = Math.max(0.001, vel * trim);
     const sustained = extraCells >= 2 || ending;
@@ -621,7 +625,20 @@ export class Engine {
     const sampled = sampleBuffer(ctx, role, midi);
     if (sampled) {
       body = this.sampleBody(ctx, sampled.buffer, sampled.sampleMidi, midi, time, dur, peak, ending);
-      send = 0.26;
+      send = role === "jewharp" ? 0 : 0.26; // jaw harp: completely dry, no ambience
+      if (role === "jewharp") {
+        // Register = resonant hum, moved independently of pitch:
+        // cavity resonance slid -1/8 register (oo-ward) while the
+        // tongue pitch sits +1/4 octave up. Locked by ear 2026-12-23.
+        const cavity = ctx.createBiquadFilter();
+        cavity.type = "peaking";
+        cavity.Q.value = 1.1;
+        cavity.gain.value = 7;
+        cavity.frequency.value = 840 * Math.pow(2, -1.5 / 12);
+        const shaped = ctx.createGain();
+        body.connect(cavity).connect(shaped);
+        body = shaped;
+      }
     } else if (plucked) {
       body = this.pluckedString(
         ctx,
@@ -647,7 +664,10 @@ export class Engine {
     } else if (role === "organ" || role === "drone") {
       body = this.organBody(ctx, role, freq, time, dur, peak, ending);
       send = 0.3;
-    } else if (role === "flute") {
+    } else if (role === "jewharp") {
+      body = this.jewHarpBody(ctx, freq, time, dur, peak, ending);
+      send = 0; // dry fallback too
+    } else if (role === "flute" || role === "ocarina") {
       body = this.fluteBody(ctx, freq, time, dur, peak, ending);
       send = 0.3;
     } else if (role === "horn") {
@@ -718,6 +738,78 @@ export class Engine {
     source.connect(body);
     source.start(time);
     source.stop(time + Math.max(0.05, dur) + release + 0.1);
+    return body;
+  }
+
+  private jewHarpBody(
+    ctx: AudioContext,
+    freq: number,
+    time: number,
+    dur: number,
+    peak: number,
+    ending: boolean,
+  ): GainNode {
+    // Springy thwang: a plucked steel tongue, modeled as a short
+    // Karplus loop like the door stopper it is. Noise flick in,
+    // bright spring decay out, mouth cavity picking harmonics.
+    // No sustained oscillator stack, no swell, no keyboard.
+    const body = ctx.createGain();
+    const ring = ending ? 2.8 : Math.max(1.5, dur + 0.7);
+    const period = 1 / Math.max(40, freq);
+    const delayA = ctx.createDelay(0.1);
+    const delayB = ctx.createDelay(0.1);
+    delayA.delayTime.value = period;
+    delayB.delayTime.value = period + 1 / ctx.sampleRate;
+    const blendA = ctx.createGain();
+    const blendB = ctx.createGain();
+    const feedback = Math.pow(0.001, period / ring);
+    blendA.gain.value = feedback * 0.52;
+    blendB.gain.value = feedback * 0.48;
+    const cavity = ctx.createBiquadFilter();
+    cavity.type = "peaking";
+    cavity.Q.value = 7;
+    cavity.gain.value = 9;
+    cavity.frequency.setValueAtTime(Math.min(1600, freq * 5), time);
+    cavity.frequency.exponentialRampToValueAtTime(Math.max(450, freq * 2.8), time + 0.35);
+    const tone = ctx.createBiquadFilter();
+    tone.type = "lowpass";
+    tone.frequency.setValueAtTime(2600, time);
+    tone.frequency.exponentialRampToValueAtTime(950, time + ring * 0.7);
+    const excite = ctx.createBufferSource();
+    excite.buffer = this.noise;
+    const exciteFilter = ctx.createBiquadFilter();
+    exciteFilter.type = "bandpass";
+    exciteFilter.frequency.value = Math.min(2200, freq * 6);
+    exciteFilter.Q.value = 1.1;
+    const exciteGain = ctx.createGain();
+    exciteGain.gain.setValueAtTime(1, time);
+    exciteGain.gain.exponentialRampToValueAtTime(0.001, time + period * 2.2);
+    excite.connect(exciteFilter);
+    exciteFilter.connect(exciteGain);
+    exciteGain.connect(delayA);
+    exciteGain.connect(delayB);
+    delayA.connect(blendA);
+    delayB.connect(blendB);
+    blendA.connect(delayA);
+    blendA.connect(delayB);
+    blendB.connect(delayA);
+    blendB.connect(delayB);
+    delayA.connect(cavity);
+    cavity.connect(tone);
+    tone.connect(body);
+    // Twang-accent breaths reshape the cavity, 2 in 2 out, 1s each.
+    for (let i = 0; i < 4; i++) {
+      const start = time + i;
+      const inbound = i % 2 === 0;
+      cavity.gain.setValueAtTime(6, start);
+      cavity.gain.linearRampToValueAtTime(inbound ? 12 : 9.5, start + 0.4);
+      cavity.gain.linearRampToValueAtTime(6, start + 1);
+    }
+    body.gain.setValueAtTime(Math.max(0.001, peak * 1.15), time);
+    body.gain.exponentialRampToValueAtTime(Math.max(0.001, peak * 0.5), time + 0.16);
+    body.gain.exponentialRampToValueAtTime(0.0001, time + ring);
+    excite.start(time, Math.random() * 0.4);
+    excite.stop(time + 0.1);
     return body;
   }
 

@@ -104,6 +104,7 @@ The instrument catalog should include, at minimum:
 - 4-, 5- and 6-string bass guitars.
 - Piano, electric piano and organ.
 - Flute, horn, bells and other appropriate instruments.
+- Ocarina (hollow-shell woodwind, distinct from flute) and Jew's harp / mouth harp (twanger), added 2026-12-23 at Caleb's direction.
 
 A complete drum kit can be represented by one stem, or divided into individual stems. Both arrangements should be possible.
 

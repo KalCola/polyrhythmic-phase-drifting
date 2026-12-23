@@ -33,7 +33,9 @@ export type Role =
   | "horn"
   | "drone"
   | "bells"
-  | "mandolin";
+  | "mandolin"
+  | "ocarina"
+  | "jewharp";
 
 export type Instrument = {
   id: string;
@@ -58,6 +60,7 @@ export const GROUP_ORDER = [
   "Strings",
   "Keys & synth",
   "Winds",
+  "Folk",
 ];
 
 export const INSTRUMENTS: Instrument[] = [
@@ -122,6 +125,8 @@ export const INSTRUMENTS: Instrument[] = [
   { id: "flute", name: "Flute", short: "Flute", group: "Winds", pitched: true, low: 60, high: 96, role: "flute", gain: 0.34, pan: 0.34 },
   { id: "horn", name: "Horn", short: "Horn", group: "Winds", pitched: true, low: 41, high: 77, role: "horn", gain: 0.4, pan: -0.2 },
   { id: "drone", name: "Drone pipe", short: "Drone", group: "Winds", pitched: true, low: 40, high: 72, role: "drone", gain: 0.32, pan: 0 },
+  { id: "ocarina", name: "Ocarina", short: "Ocarina", group: "Folk", pitched: true, low: 60, high: 91, role: "ocarina", gain: 0.38, pan: 0.3 },
+  { id: "jewharp", name: "Jew's harp (mouth harp)", short: "Jew harp", group: "Folk", pitched: true, low: 36, high: 72, role: "jewharp", gain: 0.5, pan: -0.24 },
 ];
 
 const BY_ID = new Map(INSTRUMENTS.map((item) => [item.id, item]));
