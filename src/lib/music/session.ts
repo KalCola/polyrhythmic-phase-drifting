@@ -11,7 +11,9 @@ import type {
 } from "@/lib/music/types";
 import { CELLS, asDenominator, clamp } from "@/lib/music/theory";
 
-export const STORAGE_KEY = "bearing-piece-v2";
+// v3: corrected default octaves/gain staging (guitar/bass/synth were
+// two-plus octaves too low and stem gain double-counted instrument trim).
+export const STORAGE_KEY = "bearing-piece-v4";
 
 function cell(degree: number, accent = false, relOctave = 0): Cell {
   return { rest: false, degree, accent, relOctave };
@@ -28,7 +30,7 @@ export function emptyCell(): Cell {
 export function defaultPiece(): Piece {
   return {
     name: "Cold Gate",
-    key: "D",
+    key: "Bb",
     mode: "dorian",
     quarterBpm: 112,
     endingStart: 7,
@@ -129,7 +131,7 @@ function stem(id: string, instrumentId: string, patch: Partial<Stem> = {}): Stem
     driftMode: "cyclic",
     mute: false,
     solo: false,
-    gain: inst?.gain ?? 0.6,
+    gain: 0.85,
     technique: inst?.techniques?.[0],
     synthTone: inst?.tones?.[0],
     ...patch,
@@ -144,13 +146,13 @@ export function defaultSession(): Persisted {
     selectedMeasure: 0,
     stems: [
       stem("kit", "drum-set", { transient: "natural", transientAmount: 0.7 }),
-      stem("gtr", "gtr6", { transient: "tube", transientAmount: 0.82, octave: -1 }),
+      stem("gtr", "gtr6", { transient: "tube", transientAmount: 0.62, octave: 0 }),
       stem("bass", "bass6", {
         meterNum: 7,
         meterDen: 8,
         transient: "tube",
-        transientAmount: 0.7,
-        octave: -2,
+        transientAmount: 0.55,
+        octave: -1,
       }),
       stem("vln", "violin", {
         meterNum: 7,
@@ -163,10 +165,10 @@ export function defaultSession(): Persisted {
       }),
       stem("syn", "synth", {
         transient: "digitizer",
-        transientAmount: 0.72,
-        octave: -2,
+        transientAmount: 0.6,
+        octave: -1,
         synthTone: "drone",
-        gain: 0.34,
+        gain: 0.5,
       }),
       stem("hrp", "harp", {
         meterNum: 5,
@@ -277,7 +279,7 @@ export function sanitize(input: Persisted): Persisted {
     stems,
     piece: {
       name: String(pieceIn.name || "Untitled").slice(0, 48),
-      key: String(pieceIn.key || "D"),
+      key: String(pieceIn.key || "Bb"),
       mode,
       quarterBpm: clamp(Number(pieceIn.quarterBpm) || 112, 72, 150),
       measures: cleanedMeasures,

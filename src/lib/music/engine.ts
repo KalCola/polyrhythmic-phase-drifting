@@ -1,4 +1,5 @@
 import { instrumentById, type Instrument, type Role } from "@/lib/music/catalog";
+import { preloadSamples, sampleBuffer } from "@/lib/music/samples";
 import type { Denominator, DriftMode, Persisted, TransientMode } from "@/lib/music/types";
 import {
   endingGate,
@@ -62,6 +63,7 @@ export class Engine {
   private holdG = 0;
   private sixteenth = 0.12;
   private latched: LatchedBearing | null = null;
+  private voices = new Map<string, GainNode>();
 
   constructor(private readonly getSession: GetSession) {}
 
@@ -131,6 +133,12 @@ export class Engine {
         }
       : null;
     this.sixteenth = sixteenthSeconds(session.piece.quarterBpm);
+    preloadSamples(
+      session.stems.flatMap((stem) => {
+        const inst = instrumentById(stem.instrumentId);
+        return inst ? [inst.role] : [];
+      }),
+    );
     this.playing = true;
     this.ended = false;
     this.holdG = 0;
@@ -154,7 +162,7 @@ export class Engine {
     highpass.type = "highpass";
     highpass.frequency.value = 28;
     const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -16;
+    comp.threshold.value = -14;
     comp.knee.value = 10;
     comp.ratio.value = 5;
     comp.attack.value = 0.004;
@@ -165,7 +173,7 @@ export class Engine {
     const dry = ctx.createGain();
     dry.gain.value = 1;
     const wet = ctx.createGain();
-    wet.gain.value = 0.22;
+    wet.gain.value = 0.16;
     const convolver = ctx.createConvolver();
     convolver.buffer = this.impulse(ctx, 1.8, 2.4);
     fade.connect(highpass);
@@ -275,15 +283,18 @@ export class Engine {
       extra += 1;
     }
     let dur = (1 + extra) * span * sec * 0.92;
-    const vel = (note.accent ? 1 : 0.74) * stem.gain * inst.gain * emphasis;
+    const vel = (note.accent ? 1 : 0.78) * stem.gain * (0.55 + 0.45 * inst.gain) * emphasis;
     const ending = measure >= session.piece.endingStart;
     if (!inst.pitched) {
       this.triggerDrum(ctx, dry, wet, inst, time, dur, vel, stem, note.accent, ending, cellIndex);
       return;
     }
     if (stem.synthTone === "drone" && !(note.accent || cellIndex === 0)) return;
-    if (inst.role === "guitar" && extra < 2) dur = Math.min(dur, 0.16);
-    if (inst.role === "bass" && extra < 2) dur = Math.min(dur, 0.22);
+    // Pitched bodies ring/sustain past the cell; the next note on the
+    // same stem damps the previous voice (see triggerTonal).
+    if (inst.role === "violin" || inst.role === "viola") dur = Math.max(dur, 0.55);
+    if (inst.role === "cello" || inst.role === "horn" || inst.role === "flute")
+      dur = Math.max(dur, 0.7);
     if (stem.synthTone === "stab") dur = Math.min(dur, 0.16);
     if (stem.synthTone === "drone" || inst.role === "drone" || inst.role === "organ") {
       dur = Math.max(dur, sec * 10);
@@ -297,7 +308,7 @@ export class Engine {
       inst.low,
       inst.high,
     );
-    this.triggerTonal(ctx, dry, wet, inst, midiHz(midi), time, dur, vel, stem, ending, extra);
+    this.triggerTonal(ctx, dry, wet, inst, midi, midiHz(midi), time, dur, vel, stem, ending, extra);
   }
 
   // ---- Drums ------------------------------------------------------------
@@ -566,6 +577,7 @@ export class Engine {
     dry: AudioNode,
     wet: AudioNode,
     inst: Instrument,
+    midi: number,
     freq: number,
     time: number,
     dur: number,
@@ -574,8 +586,22 @@ export class Engine {
     ending: boolean,
     extraCells: number,
   ) {
-    const peak = Math.max(0.001, vel);
     const role = inst.role;
+    // Per-family level trim, measured by offline render: bowed/wind
+    // bodies sum hotter than plucked/piano at the same velocity.
+    const trim =
+      role === "violin" || role === "viola" || role === "cello" || role === "upright"
+        ? 0.72
+        : role === "flute" || role === "horn"
+          ? 0.72
+          : role === "piano"
+            ? 1.35
+            : role === "harp"
+              ? 1.55
+              : role === "mandolin"
+                ? 1.2
+                : 1;
+    const peak = Math.max(0.001, vel * trim);
     const sustained = extraCells >= 2 || ending;
     let body: GainNode;
     let send = 0.2;
@@ -592,7 +618,11 @@ export class Engine {
       role === "cello" ||
       (role === "upright" && stem.technique === "bow");
 
-    if (plucked) {
+    const sampled = sampleBuffer(ctx, role, midi);
+    if (sampled) {
+      body = this.sampleBody(ctx, sampled.buffer, sampled.sampleMidi, midi, time, dur, peak, ending);
+      send = 0.26;
+    } else if (plucked) {
       body = this.pluckedString(
         ctx,
         role,
@@ -632,6 +662,17 @@ export class Engine {
       send = stem.transient === "digitizer" ? 0.08 : 0.18;
     }
 
+    const dampPrevious =
+      role === "guitar" || role === "bass" || role === "mandolin" || bowed || role === "synth";
+    if (dampPrevious) {
+      const previous = this.voices.get(stem.id);
+      if (previous) {
+        previous.gain.cancelScheduledValues(time);
+        previous.gain.setTargetAtTime(0.0001, time, role === "bass" ? 0.045 : 0.025);
+      }
+      this.voices.set(stem.id, body);
+    }
+
     this.process(
       ctx,
       body,
@@ -648,10 +689,38 @@ export class Engine {
   }
 
   /**
-   * Karplus-Strong style string: a pick/finger noise burst into a tuned
-   * feedback delay. One pitch per note; bright edge dies first; short
-   * notes choke, sustained notes ring.
+   * Karplus-Strong string with a body. Excitation is a short pick/finger
+   * burst; the loop's lowpass is the string losing brightness, feedback
+   * sets a natural ring time per instrument, and parallel body
+   * resonances (soundhole / soundboard / bridge) give it a wooden box
+   * instead of a bare wire. Notes ring past the cell; the next note on
+   * the stem damps this voice.
    */
+  private sampleBody(
+    ctx: AudioContext,
+    buffer: AudioBuffer,
+    sampleMidi: number,
+    midi: number,
+    time: number,
+    dur: number,
+    peak: number,
+    ending: boolean,
+  ): GainNode {
+    const body = ctx.createGain();
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = Math.pow(2, (midi - sampleMidi) / 12);
+    const release = ending ? 1.6 : Math.max(0.35, dur);
+    body.gain.setValueAtTime(0.0001, time);
+    body.gain.exponentialRampToValueAtTime(Math.max(0.001, peak), time + 0.008);
+    body.gain.setValueAtTime(Math.max(0.001, peak), time + Math.max(0.05, dur));
+    body.gain.exponentialRampToValueAtTime(0.0001, time + Math.max(0.05, dur) + release);
+    source.connect(body);
+    source.start(time);
+    source.stop(time + Math.max(0.05, dur) + release + 0.1);
+    return body;
+  }
+
   private pluckedString(
     ctx: AudioContext,
     role: Role,
@@ -663,88 +732,129 @@ export class Engine {
     sustained: boolean,
     ending: boolean,
   ): GainNode {
-    const release = ending ? 1.1 : sustained ? 0.55 : 0.1;
-    const body = this.envelope(ctx, time, Math.max(0.06, dur), 0.002, peak, release);
+    const ring =
+      role === "harp"
+        ? 2.6
+        : role === "bass" || role === "upright"
+          ? 2.0
+          : role === "mandolin"
+            ? 1.1
+            : 1.35;
+    const total = ending ? ring + 0.6 : Math.max(dur + 0.35, ring * (sustained ? 1 : 0.72));
+    const body = ctx.createGain();
+    body.gain.setValueAtTime(0.0001, time);
+    body.gain.exponentialRampToValueAtTime(Math.max(0.001, peak), time + 0.004);
+    body.gain.setTargetAtTime(Math.max(0.001, peak * 0.82), time + 0.01, 0.09);
+    body.gain.setTargetAtTime(0.0001, time + total * 0.38, total * 0.13);
+
     const brightness =
-      role === "harp" || role === "mandolin"
-        ? 11
-        : role === "guitar"
-          ? 8.5
-          : role === "bass"
-            ? 5
-            : 6;
-    const ring = ending ? 2.6 : sustained ? Math.max(0.7, dur * 1.6) : Math.max(0.16, dur * 1.1);
+      role === "harp" || role === "mandolin" ? 20 : role === "guitar" ? 15 : role === "bass" ? 9 : 8;
+    const bodyModes: [number, number, number][] =
+      role === "guitar"
+        ? [[98, 5, 1.1], [196, 4, 1.4], [392, 2.5, 2], [2800, 3, 1.2]]
+        : role === "bass"
+          ? [[58, 5, 1], [116, 4, 1.3], [700, 2.5, 1.6]]
+          : role === "upright"
+            ? [[55, 5, 1], [110, 4, 1.2], [220, 3, 1.6], [900, 2, 2]]
+            : role === "harp"
+              ? [[240, 3.5, 1.6], [480, 3, 2], [1250, 2.5, 2.2]]
+              : [[400, 4, 1.8], [800, 3, 2], [2400, 3, 1.6]];
 
     const string = (f: number, gain: number) => {
       const period = 1 / Math.max(28, f);
+      // Classic Karplus-Strong loop: two delay taps one sample apart,
+      // blended. The blend is the string's brightness loss per cycle;
+      // feedback gain sets ring time. (A biquad lowpass in this loop
+      // is unstable or dead depending on Q sign — measured offline.)
+      const blend =
+        role === "harp" || role === "mandolin" ? 0.46 : role === "guitar" ? 0.5 : 0.52;
       const delay = ctx.createDelay(0.06);
-      delay.delayTime.value = period;
-      const damp = ctx.createBiquadFilter();
-      damp.type = "lowpass";
-      damp.frequency.value = Math.min(9200, Math.max(650, f * brightness * (slap ? 1.35 : 1)));
-      damp.Q.value = 0.4;
+      delay.delayTime.setValueAtTime(period * 0.996, time);
+      delay.delayTime.linearRampToValueAtTime(period, time + 0.07);
+      const delayPlus = ctx.createDelay(0.06);
+      delayPlus.delayTime.value = period + 1 / ctx.sampleRate;
+      const tapA = ctx.createGain();
+      tapA.gain.value = 1 - blend;
+      const tapB = ctx.createGain();
+      tapB.gain.value = blend;
+      const loopSum = ctx.createGain();
       const feedback = ctx.createGain();
-      const fb = Math.min(0.985, Math.max(0.72, Math.pow(0.001, period / ring)));
-      feedback.gain.setValueAtTime(fb, time);
-      feedback.gain.linearRampToValueAtTime(0, time + dur + release + 0.1);
-      delay.connect(damp);
-      damp.connect(feedback);
+      feedback.gain.value = Math.min(0.997, Math.pow(10, (-3 * period) / ring));
+      delay.connect(tapA);
+      delayPlus.connect(tapB);
+      tapA.connect(loopSum);
+      tapB.connect(loopSum);
+      loopSum.connect(feedback);
       feedback.connect(delay);
+      feedback.connect(delayPlus);
+
       const tap = ctx.createGain();
-      tap.gain.value = gain;
-      delay.connect(tap);
+      tap.gain.value = gain * 0.9;
+      // Broad wooden-body EQ: low shelf warmth + gentle top rolloff.
+      // Narrow peaking modes ring like a chip synth — measured by ear.
+      const warmth = ctx.createBiquadFilter();
+      warmth.type = "lowshelf";
+      warmth.frequency.value = bodyModes[0]?.[0] ?? 120;
+      warmth.gain.value = 4;
+      const top = ctx.createBiquadFilter();
+      top.type = "lowpass";
+      top.frequency.value =
+        role === "harp" ? 5200 : role === "mandolin" ? 4600 : role === "guitar" ? 3600 : 2400;
+      top.Q.value = -2;
+      loopSum.connect(warmth);
+      warmth.connect(top);
+      top.connect(tap);
       tap.connect(body);
 
-      // Pick/finger excitation fills the string, then gets out of the way.
       const burst = this.noiseSource(ctx);
       const exciteFilter = ctx.createBiquadFilter();
-      exciteFilter.type = "bandpass";
-      exciteFilter.frequency.value = Math.min(7600, Math.max(700, f * (slap ? 9 : 6)));
-      exciteFilter.Q.value = 0.65;
+      exciteFilter.type = "lowpass";
+      exciteFilter.frequency.value = Math.min(6500, Math.max(900, f * (slap ? 12 : 7)));
+      exciteFilter.Q.value = -2;
       const exciteGain = ctx.createGain();
-      const burstLen = Math.min(0.035, Math.max(0.004, period * (slap ? 2.2 : 1.4)));
-      exciteGain.gain.setValueAtTime(peak * gain * (slap ? 1.5 : 1.05), time);
+      const burstLen = Math.min(0.03, Math.max(0.003, period * 1.15));
+      exciteGain.gain.setValueAtTime(peak * gain * 2.1, time);
       exciteGain.gain.exponentialRampToValueAtTime(0.0001, time + burstLen);
       burst.connect(exciteFilter);
       exciteFilter.connect(exciteGain);
       exciteGain.connect(delay);
-      // Direct pick transient, quieter than the string it started.
-      const pickTap = ctx.createGain();
-      pickTap.gain.value = 0.32;
-      exciteGain.connect(pickTap);
-      pickTap.connect(body);
+      exciteGain.connect(delayPlus);
       burst.start(time);
       burst.stop(time + burstLen + 0.03);
     };
 
     string(freq, 1);
-    if (role === "mandolin") string(freq * 1.0035, 0.45); // double course
+    if (role === "mandolin") string(freq * 1.004, 0.5);
     if (role === "bass" || role === "upright") {
-      // Fundamental weight under the string, not a stacked chord.
       const sub = ctx.createOscillator();
       sub.type = "sine";
       sub.frequency.value = freq;
-      const subGain = this.envelope(
-        ctx,
-        time,
-        Math.max(0.06, dur),
-        0.004,
-        peak * 0.34,
-        release * 0.7,
-      );
+      const subGain = ctx.createGain();
+      subGain.gain.setValueAtTime(0.0001, time);
+      subGain.gain.exponentialRampToValueAtTime(peak * 0.3, time + 0.008);
+      subGain.gain.setTargetAtTime(0.0001, time + total * 0.4, total * 0.14);
       sub.connect(subGain);
       subGain.connect(body);
       sub.start(time);
-      sub.stop(time + dur + release + 0.2);
+      sub.stop(time + total + 0.3);
     }
-    if (slap) {
-      const hit = this.noiseBurst(ctx, time, 0.03, peak * 0.75, "bandpass", 1150, 0.8);
-      hit.connect(body);
-    }
+    // Pick click / fingertip / slap: the attack tell, kept under the string.
+    const attack =
+      role === "guitar" || role === "mandolin"
+        ? this.noiseBurst(ctx, time, 0.012, peak * 0.34, "highpass", 2600, 0.7)
+        : slap
+          ? this.noiseBurst(ctx, time, 0.03, peak * 0.8, "bandpass", 1150, 0.8)
+          : this.noiseBurst(ctx, time, 0.02, peak * 0.2, "bandpass", Math.min(2400, freq * 5), 0.8);
+    attack.connect(body);
     return body;
   }
 
-  /** Bow friction into a sustained string with per-instrument formant. */
+  /**
+   * Bowed string: sawtooth harmonic series through wooden body modes
+   * (air resonance, top plate, bridge hill), bow-hair noise that bites
+   * at the attack and settles to a faint hiss, vibrato that arrives
+   * after the bow speaks. Sustains past the cell like a held bow stroke.
+   */
   private bowedString(
     ctx: AudioContext,
     role: Role,
@@ -755,65 +865,88 @@ export class Engine {
     ending: boolean,
   ): GainNode {
     const attack =
-      role === "violin" ? 0.085 : role === "viola" ? 0.11 : role === "cello" ? 0.15 : 0.13;
-    const body = this.sustainEnvelope(ctx, time, dur, attack, peak, ending ? 0.9 : 0.38);
+      role === "violin" ? 0.06 : role === "viola" ? 0.08 : role === "cello" ? 0.11 : 0.1;
+    const total = Math.max(dur, ending ? 1.4 : 0.62);
+    const body = ctx.createGain();
+    body.gain.setValueAtTime(0.0001, time);
+    body.gain.exponentialRampToValueAtTime(Math.max(0.001, peak), time + attack);
+    body.gain.setTargetAtTime(Math.max(0.001, peak * 0.88), time + attack, 0.16);
+    body.gain.setTargetAtTime(0.0001, time + total, ending ? 0.3 : 0.14);
+
+    const modes: [number, number, number][] =
+      role === "violin"
+        ? [[280, 4, 2.2], [520, 3.5, 2.4], [2900, 5, 1.4]]
+        : role === "viola"
+          ? [[220, 4, 2.2], [440, 3.5, 2.4], [2300, 4.5, 1.4]]
+          : role === "cello"
+            ? [[98, 4.5, 2], [196, 4, 2.2], [1500, 4, 1.5]]
+            : [[62, 4.5, 2], [124, 4, 2.2], [950, 3.5, 1.6]];
     const brightness =
-      role === "violin" ? 3400 : role === "viola" ? 2700 : role === "cello" ? 1900 : 1300;
-    const formant =
-      role === "violin" ? 2900 : role === "viola" ? 2300 : role === "cello" ? 1500 : 950;
+      role === "violin" ? 3400 : role === "viola" ? 2800 : role === "cello" ? 2100 : 1500;
 
     const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
+    // Bowed-string spectrum falls faster than a raw sawtooth (which
+    // reads as brass/trumpet through formants). Custom periodic wave:
+    // harmonics ~1/n^1.6 with alternating phase.
+    const harmonics = 24;
+    const real = new Float32Array(harmonics + 1);
+    const imag = new Float32Array(harmonics + 1);
+    for (let n = 1; n <= harmonics; n += 1) {
+      imag[n] = (n % 2 === 0 ? -1 : 1) / Math.pow(n, 1.6);
+    }
+    osc.setPeriodicWave(ctx.createPeriodicWave(real, imag));
     osc.frequency.value = freq;
-    // Vibrato arrives after the bow speaks, it is not there at the attack.
     const lfo = ctx.createOscillator();
-    lfo.frequency.value = role === "cello" || role === "upright" ? 4.6 : 5.4;
+    lfo.frequency.value = role === "cello" || role === "upright" ? 4.8 : 5.6;
     const depth = ctx.createGain();
     depth.gain.setValueAtTime(0, time);
-    depth.gain.linearRampToValueAtTime(7, time + attack + 0.28);
+    depth.gain.linearRampToValueAtTime(18, time + attack + 0.2);
     lfo.connect(depth);
     depth.connect(osc.detune);
     lfo.start(time);
-    lfo.stop(time + dur + 1);
+    lfo.stop(time + total + 1);
 
     const lowpass = ctx.createBiquadFilter();
     lowpass.type = "lowpass";
-    lowpass.frequency.setValueAtTime(brightness * 0.55, time);
-    lowpass.frequency.linearRampToValueAtTime(brightness, time + attack + 0.08);
-    lowpass.Q.value = 0.5;
-    osc.connect(lowpass);
+    lowpass.frequency.setValueAtTime(brightness * 0.45, time);
+    lowpass.frequency.linearRampToValueAtTime(brightness, time + attack + 0.05);
+    lowpass.Q.value = 0.4;
+    // Broad body warmth only; narrow modes ring chip-like.
+    const warmth = ctx.createBiquadFilter();
+    warmth.type = "lowshelf";
+    warmth.frequency.value = modes[0]?.[0] ?? 240;
+    warmth.gain.value = 3.5;
+    osc.connect(warmth);
+    warmth.connect(lowpass);
     lowpass.connect(body);
+    const fundamental = ctx.createOscillator();
+    fundamental.type = "sine";
+    fundamental.frequency.value = freq;
+    const fundamentalGain = ctx.createGain();
+    fundamentalGain.gain.value = 0.18;
+    fundamental.connect(fundamentalGain);
+    fundamentalGain.connect(body);
+    fundamental.start(time);
+    fundamental.stop(time + total + 1);
 
-    const formantFilter = ctx.createBiquadFilter();
-    formantFilter.type = "bandpass";
-    formantFilter.frequency.value = formant;
-    formantFilter.Q.value = 1.6;
-    const formantGain = ctx.createGain();
-    formantGain.gain.value = 0.42;
-    osc.connect(formantFilter);
-    formantFilter.connect(formantGain);
-    formantGain.connect(body);
-
-    // Bow hair friction: scrape at the onset, faint hair while sustained.
     const friction = this.noiseSource(ctx);
     const frictionFilter = ctx.createBiquadFilter();
     frictionFilter.type = "bandpass";
-    frictionFilter.frequency.value = Math.min(5200, Math.max(900, freq * 3.2));
-    frictionFilter.Q.value = 0.7;
+    frictionFilter.frequency.value = role === "violin" ? 4200 : 3000;
+    frictionFilter.Q.value = 0.6;
     const frictionGain = ctx.createGain();
     frictionGain.gain.setValueAtTime(0.0001, time);
-    frictionGain.gain.exponentialRampToValueAtTime(peak * 0.14, time + attack * 0.7);
-    frictionGain.gain.exponentialRampToValueAtTime(peak * 0.035, time + attack + 0.16);
-    frictionGain.gain.setValueAtTime(peak * 0.035, time + Math.max(attack + 0.16, dur));
-    frictionGain.gain.exponentialRampToValueAtTime(0.0001, time + dur + 0.4);
+    frictionGain.gain.exponentialRampToValueAtTime(peak * 0.3, time + attack * 0.6);
+    frictionGain.gain.exponentialRampToValueAtTime(peak * 0.07, time + attack + 0.14);
+    frictionGain.gain.setTargetAtTime(0.0001, time + total, 0.12);
     friction.connect(frictionFilter);
     frictionFilter.connect(frictionGain);
     frictionGain.connect(body);
     friction.start(time);
-    friction.stop(time + dur + 0.6);
+    friction.stop(time + total + 0.6);
 
     osc.start(time);
-    osc.stop(time + dur + 1);
+    osc.stop(time + total + 1);
     return body;
   }
 
@@ -826,11 +959,11 @@ export class Engine {
     peak: number,
     ending: boolean,
   ): GainNode {
-    const release = ending ? 1.2 : 0.5;
-    const body = this.envelope(ctx, time, Math.max(0.1, dur), 0.002, peak, release);
+    const release = ending ? 1.6 : 0.9;
+    const body = this.envelope(ctx, time, Math.max(0.35, dur), 0.002, peak, release);
     const darkening = ctx.createBiquadFilter();
     darkening.type = "lowpass";
-    darkening.frequency.setValueAtTime(Math.min(8200, freq * 14), time);
+    darkening.frequency.setValueAtTime(Math.min(6200, freq * 10), time);
     darkening.frequency.exponentialRampToValueAtTime(
       Math.max(700, freq * 4),
       time + Math.max(0.25, dur),
@@ -838,9 +971,12 @@ export class Engine {
     darkening.connect(body);
     const partials: [number, number, number][] = [
       [1, 1, 1],
-      [2.005, 0.48, 0.55],
-      [2.99, 0.2, 0.3],
-      [4.2, 0.07, 0.16],
+      [2.004, 0.55, 0.62],
+      [3.01, 0.28, 0.4],
+      [4.03, 0.16, 0.26],
+      [5.06, 0.09, 0.17],
+      [6.12, 0.05, 0.11],
+      [7.2, 0.028, 0.07],
     ];
     for (const [ratio, gain, decay] of partials) {
       const osc = ctx.createOscillator();
@@ -859,7 +995,7 @@ export class Engine {
       osc.start(time);
       osc.stop(time + dur + release + 0.2);
     }
-    const hammer = this.noiseBurst(ctx, time, 0.018, peak * 0.4, "bandpass", 2600, 0.8);
+    const hammer = this.noiseBurst(ctx, time, 0.022, peak * 0.65, "bandpass", 2100, 0.8);
     hammer.connect(body);
     return body;
   }
@@ -983,7 +1119,7 @@ export class Engine {
     harmonic.type = "sine";
     harmonic.frequency.value = freq * 2;
     const harmonicGain = ctx.createGain();
-    harmonicGain.gain.value = 0.16;
+    harmonicGain.gain.value = 0.24;
     osc.connect(body);
     harmonic.connect(harmonicGain);
     harmonicGain.connect(body);
@@ -991,7 +1127,7 @@ export class Engine {
       ctx,
       time,
       Math.max(0.1, dur),
-      peak * 0.12,
+      peak * 0.2,
       "bandpass",
       freq * 2,
       1.4,
@@ -1021,7 +1157,7 @@ export class Engine {
     const bell = ctx.createBiquadFilter();
     bell.type = "lowpass";
     bell.frequency.setValueAtTime(Math.max(420, freq * 2.2), time);
-    bell.frequency.linearRampToValueAtTime(Math.min(3600, Math.max(1100, freq * 6.5)), time + 0.16);
+    bell.frequency.linearRampToValueAtTime(Math.min(4600, Math.max(1300, freq * 8)), time + 0.16);
     bell.Q.value = 0.8;
     osc.connect(bell);
     bell.connect(body);
@@ -1158,7 +1294,7 @@ export class Engine {
     const intensity = Math.min(1, Math.max(0, Number.isFinite(intensityRaw) ? intensityRaw : 0.5));
     const grain = Math.min(1, Math.max(0, Number.isFinite(grainRaw) ? grainRaw : 0.15));
     const out = ctx.createGain();
-    out.gain.value = mode === "tube" ? 0.82 : 1;
+    out.gain.value = mode === "tube" ? 0.9 : 1;
     const panner = ctx.createStereoPanner();
     panner.pan.value = Math.min(1, Math.max(-1, pan));
     out.connect(panner);
@@ -1175,17 +1311,17 @@ export class Engine {
 
     if (mode === "tube") {
       const pre = ctx.createGain();
-      pre.gain.value = 1 + intensity * 2.4;
+      pre.gain.value = 1 + intensity * 1.5;
       const shaper = ctx.createWaveShaper();
-      shaper.curve = this.curve(`tube-${(1.4 + intensity * 4.2).toFixed(2)}`, () =>
-        this.tubeCurve(1.4 + intensity * 4.2),
+      shaper.curve = this.curve(`tube-${(0.9 + intensity * 2.1).toFixed(2)}`, () =>
+        this.tubeCurve(0.9 + intensity * 2.1),
       );
       shaper.oversample = "2x";
       const cabinet = ctx.createBiquadFilter();
       cabinet.type = "lowpass";
       cabinet.Q.value = 0.7;
-      cabinet.frequency.setValueAtTime(6400 - intensity * 1400, time);
-      cabinet.frequency.exponentialRampToValueAtTime(2900 - intensity * 800, time + 0.22);
+      cabinet.frequency.setValueAtTime(7800 - intensity * 1200, time);
+      cabinet.frequency.exponentialRampToValueAtTime(4400 - intensity * 900, time + 0.22);
       const cabinetFloor = ctx.createBiquadFilter();
       cabinetFloor.type = "highpass";
       cabinetFloor.frequency.value = 72;
@@ -1220,7 +1356,7 @@ export class Engine {
     samplerFilter.type = "lowpass";
     samplerFilter.frequency.value = 9200 - grain * 4600;
     const attackGain = ctx.createGain();
-    const attackPeak = 0.1 + intensity * (0.28 + grain * 0.62);
+    const attackPeak = 0.06 + intensity * (0.18 + grain * 0.45);
     attackGain.gain.setValueAtTime(attackPeak, time);
     attackGain.gain.exponentialRampToValueAtTime(0.0001, time + attackDur);
     input.connect(shaper);
